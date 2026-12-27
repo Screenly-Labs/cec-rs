@@ -1,0 +1,40 @@
+[package]
+name = "cec-rs"
+version = "2026.12.0"
+description = "Synchronous HDMI-CEC control over the Linux kernel CEC interface: power, One Touch Play and remote keys"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/Screenly-Labs/cec-rs"
+readme = "README.md"
+keywords = ["cec", "hdmi-cec", "hdmi", "linux", "signage"]
+categories = ["hardware-support", "os::linux-apis"]
+include = ["src/**", "README.md", "LICENSE"]
+# The crates.io name `cec-rs` belongs to an unrelated (deprecated) libcec
+# wrapper. This crate is consumed as a git-tag dependency only.
+publish = false
+
+[lib]
+name = "cec_rs"
+
+[features]
+default = []
+# The `cec-rs` command-line tool. It has no extra dependencies.
+cli = []
+
+[[bin]]
+name = "cec-rs"
+path = "src/bin/cec-rs.rs"
+required-features = ["cli"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std"] }
+
+[lints.rust]
+# `forbid` is not possible: rustix's `ioctl` is `unsafe`. The one call
+# site, in `src/linux.rs`, carries a local `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

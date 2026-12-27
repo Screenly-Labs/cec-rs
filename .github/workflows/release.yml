@@ -1,0 +1,157 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+# Actions come only from GitHub and official vendors (see the `actions`
+# job in ci.yml), all pinned by SHA.
+#
+# Nothing by default; each job asks for exactly what it uses. The build
+# jobs compile crate build scripts and run third-party `cross` images, so
+# they get a read-only token; only the job that publishes can write.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A tag that disagrees with Cargo.toml would ship archives named for
+  # one version holding a binary that reports another.
+  version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the tag matches Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(sh packaging/version.sh)"
+          if [ "${tag}" != "${crate}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml" \
+                 "version ${crate}. Bump Cargo.toml (and Cargo.lock) or" \
+                 "retag."
+            exit 1
+          fi
+          echo "releasing ${crate}"
+
+  # Static musl CLI binaries, cross-compiled with the pinned images in
+  # Cross.toml. Linux only: the kernel CEC interface is Linux-only, and
+  # the CLI elsewhere would only ever print `Unsupported`.
+  linux:
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-musleabihf
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Deliberately no build cache: a release binary must not be linked
+      # against outputs an earlier workflow run left behind.
+      - name: install cross
+        run: cargo install cross --locked --version 0.2.5
+      - run: cross build --release --locked --features cli --target ${{ matrix.target }}
+      - name: the binary reports the release version
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          got="$(target/${{ matrix.target }}/release/cec-rs --version)"
+          [ "${got}" = "cec-rs ${GITHUB_REF_NAME#v}" ] || {
+            echo "::error::built binary reports '${got}'"
+            exit 1
+          }
+      - name: archive
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          S="cec-rs-${V}-${{ matrix.target }}"
+          mkdir -p dist "${S}"
+          install -m0755 target/${{ matrix.target }}/release/cec-rs "${S}/cec-rs"
+          cp LICENSE README.md "${S}/"
+          tar -czf "dist/${S}.tar.gz" "${S}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: [linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the release, generate its notes
+      id-token: write # OIDC, to sign the attestation and cosign bundles
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: cd dist && sha256sum * > SHA256SUMS
+
+      # Keyless cosign bundle (`<file>.sigstore.json`) for every archive
+      # and for SHA256SUMS. Signed here, never in a build job, which runs
+      # third-party code and must not hold a token that can sign.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.4"
+      - name: sign release files
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::nothing to sign in dist/"; exit 1; }
+          for f in "${files[@]}"; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f" > /dev/null
+            echo "signed $f"
+          done
+      - name: verify release signatures
+        run: |
+          shopt -s nullglob
+          n=0
+          for f in dist/*; do
+            case "$f" in *.sigstore.json) continue ;; esac
+            cosign verify-blob \
+              --bundle "${f}.sigstore.json" \
+              --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$f"
+            n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || { echo "::error::nothing verified"; exit 1; }
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      # Created as a draft, filled, then published, so the release never
+      # appears without its assets. A re-run finds the existing release
+      # and replaces its assets with --clobber instead of failing.
+      - name: publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::nothing to release in dist/"; exit 1; }
+          export GH_REPO="${GITHUB_REPOSITORY}"
+
+          if ! gh release view "${TAG}" > /dev/null 2>&1; then
+            gh release create "${TAG}" --verify-tag --draft \
+              --title "${TAG}" --generate-notes
+          fi
+          gh release upload "${TAG}" "${files[@]}" --clobber
+          if [ "$(gh release view "${TAG}" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh release edit "${TAG}" --draft=false --latest
+          fi
+          echo "released ${TAG} with ${#files[@]} assets"
